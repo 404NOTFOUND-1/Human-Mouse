@@ -41,7 +41,14 @@ def create_release(
                 if "__pycache__" in file_path.parts or file_path.suffix in (".pyc", ".pyo"):
                     continue
                 arcname = "human_mouse/" + file_path.relative_to(pkg_dir).as_posix()
-                zf.write(file_path, arcname=arcname)
+                if arcname == "human_mouse/version.py" and version != __version__:
+                    zf.writestr(
+                        arcname,
+                        f'"""Centralized version metadata for HumanMouse Studio."""\n\n'
+                        f"__version__ = {version!r}\n",
+                    )
+                else:
+                    zf.write(file_path, arcname=arcname)
     elif mode == "exe":
         src_exe = ROOT / "dist" / "HumanMouseStudio.exe"
         if not src_exe.is_file():

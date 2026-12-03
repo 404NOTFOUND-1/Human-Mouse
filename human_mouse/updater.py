@@ -686,6 +686,24 @@ def clear_patch(patch_dir: Path | None = None) -> bool:
     return True
 
 
+_PYI_STRIP_EXACT = frozenset(
+    {"_MEIPASS2", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"}
+)
+
+
+def _build_clean_restart_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip inherited PyInstaller/Tcl-Tk variables so a restarted child EXE starts fresh."""
+    source_env = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for key, value in source_env.items():
+        upper = key.upper()
+        if upper in _PYI_STRIP_EXACT or upper.startswith("_PYI_") or upper.startswith("_MEI"):
+            continue
+        cleaned[key] = value
+    cleaned["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return cleaned
+
+
 def create_exe_updater_script(
     new_exe: Path,
     target_exe: Path,
@@ -726,6 +744,7 @@ def create_exe_updater_script(
         ")",
         'if exist "%BAK%" del /f /q "%BAK%" >nul 2>nul',
         'if exist "%NEW%" del /f /q "%NEW%" >nul 2>nul',
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
         launch_line,
         ":cleanup",
         'del "%~f0" >nul 2>nul',
@@ -749,12 +768,18 @@ def apply_update(
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
         if restart:
+            clean_env = _build_clean_restart_env()
             cmd = (
                 [sys.executable]
                 if getattr(sys, "frozen", False)
                 else [sys.executable, "-m", "human_mouse", "gui"]
             )
-            subprocess.Popen(cmd)
+            popen_kwargs: dict[str, Any] = {"env": clean_env, "close_fds": True}
+            if sys.platform == "win32" and getattr(sys, "frozen", False):
+                popen_kwargs["creationflags"] = getattr(
+                    subprocess, "DETACHED_PROCESS", 0
+                ) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(cmd, **popen_kwargs)
             return "restarting_patch"
         return "patched"
 
@@ -764,11 +789,17 @@ def apply_update(
             raise RuntimeError(
                 "当前为源码运行模式，不会自动覆盖 python.exe；请使用热更新包 (.zip) 或运行打包后的 HumanMouseStudio.exe。"
             )
+        clean_env = _build_clean_restart_env()
         bat_path = create_exe_updater_script(downloaded, Path(sys.executable), os.getpid())
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
             subprocess, "DETACHED_PROCESS", 0
         )
-        subprocess.Popen(["cmd.exe", "/c", str(bat_path)], creationflags=flags)
+        subprocess.Popen(
+            ["cmd.exe", "/c", str(bat_path)],
+            env=clean_env,
+            close_fds=True,
+            creationflags=flags,
+        )
         return "restarting_exe"
 
     raise ValueError(f"Unsupported package_type: {info.package_type!r}")

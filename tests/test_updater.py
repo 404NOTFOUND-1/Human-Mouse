@@ -18,8 +18,10 @@ from unittest import mock
 
 from human_mouse.updater import (
     UpdateInfo,
+    _build_clean_restart_env,
     _extract_github_repo,
     apply_patch_update,
+    apply_update,
     check_for_updates,
     clear_patch,
     compute_sha256,
@@ -108,6 +110,9 @@ class TestUpdater(unittest.TestCase):
             )
             self.assertTrue(artifact.is_file())
             self.assertTrue(manifest.is_file())
+            with zipfile.ZipFile(artifact, "r") as zf:
+                version_py = zf.read("human_mouse/version.py").decode("utf-8")
+                self.assertIn("9.9.0", version_py)
 
             # 1. Check & download from local folder
             info_local = check_for_updates(str(rel_dir), current_version="0.2.0")
@@ -365,6 +370,65 @@ class TestUpdater(unittest.TestCase):
                 info_c = check_for_updates("github:owner/repo", current_version="0.3.1")
         self.assertEqual(info_c.latest_version, "v1.4.0")
         self.assertEqual(seen_headers.get("Authorization"), "Bearer ghp_testtoken123")
+
+    def test_clean_restart_env_and_frozen_patch_restart(self) -> None:
+        dirty = {
+            "_MEIPASS2": r"C:\Temp\_MEI12345",
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI12345",
+            "_PYI_ARCHIVE_FILE": r"C:\App\HumanMouseStudio.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "TCL_LIBRARY": r"C:\Temp\_MEI12345\_tcl_data",
+            "TK_LIBRARY": r"C:\Temp\_MEI12345\_tk_data",
+            "PYTHONHOME": r"C:\Temp\_MEI12345",
+            "PYTHONPATH": r"C:\Temp\_MEI12345",
+            "LOCALAPPDATA": r"C:\Users\demo\AppData\Local",
+            "PATH": r"C:\Windows\System32",
+        }
+        cleaned = _build_clean_restart_env(dirty)
+        self.assertEqual(cleaned["PYINSTALLER_RESET_ENVIRONMENT"], "1")
+        self.assertEqual(cleaned["LOCALAPPDATA"], r"C:\Users\demo\AppData\Local")
+        self.assertEqual(cleaned["PATH"], r"C:\Windows\System32")
+        for forbidden in (
+            "_MEIPASS2",
+            "_PYI_APPLICATION_HOME_DIR",
+            "_PYI_ARCHIVE_FILE",
+            "_PYI_PARENT_PROCESS_LEVEL",
+            "TCL_LIBRARY",
+            "TK_LIBRARY",
+            "PYTHONHOME",
+            "PYTHONPATH",
+        ):
+            self.assertNotIn(forbidden, cleaned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rel_dir = tmp_path / "release"
+            app_dir = tmp_path / "app_data"
+            create_release(mode="patch", version="9.9.1", out_dir=rel_dir, notes="restart test")
+            info = check_for_updates(str(rel_dir), current_version="0.3.1")
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HUMAN_MOUSE_APP_DIR": str(app_dir),
+                    "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI99999",
+                    "TCL_LIBRARY": r"C:\Temp\_MEI99999\_tcl_data",
+                },
+            ):
+                with mock.patch.object(sys, "frozen", True, create=True):
+                    with mock.patch("subprocess.Popen") as mock_popen:
+                        outcome = apply_update(info, restart=True)
+            self.assertEqual(outcome, "restarting_patch")
+            mock_popen.assert_called_once()
+            popen_args, popen_kwargs = mock_popen.call_args
+            self.assertEqual(popen_args[0], [sys.executable])
+            self.assertTrue(popen_kwargs.get("close_fds"))
+            spawn_env = popen_kwargs.get("env")
+            self.assertIsInstance(spawn_env, dict)
+            assert isinstance(spawn_env, dict)
+            self.assertEqual(spawn_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            self.assertNotIn("_PYI_APPLICATION_HOME_DIR", spawn_env)
+            self.assertNotIn("TCL_LIBRARY", spawn_env)
 
 
 if __name__ == "__main__":
