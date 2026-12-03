@@ -1,0 +1,36 @@
+{
+  "profile": "normal",
+  "actions": [
+    {
+      "action": "move",
+      "x": 640,
+      "y": 420,
+      "radius": 4
+    },
+    {
+      "action": "pause",
+      "seconds": 0.25,
+      "jitter": 0.06
+    },
+    {
+      "action": "move",
+      "x": 1280,
+      "y": 720,
+      "speed": 1.1
+    },
+    {
+      "action": "scroll",
+      "clicks": -4
+    },
+    {
+      "action": "pause",
+      "seconds": 0.2,
+      "jitter": 0.05
+    },
+    {
+      "action": "move_rel",
+      "dx": -180,
+      "dy": 90
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+.build-venv/
+build/
+dist/
+release/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+*.egg-info/
+self_test_out.txt
