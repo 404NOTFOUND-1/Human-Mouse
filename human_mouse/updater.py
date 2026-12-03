@@ -26,6 +26,7 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "update_source": "",
     "auto_check_updates": False,
     "theme": "system",
+    "window": None,
 }
 
 _VERSION_RE = re.compile(r"^[vV]?\s*(\d+(?:\.\d+)*)")
@@ -74,6 +75,56 @@ def is_running_patched() -> bool:
         return False
 
 
+def _is_numeric(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def _sanitize_window_settings(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize persisted window size, position, and split ratio."""
+    if not isinstance(raw, dict):
+        return None
+    raw_w = raw.get("width")
+    raw_h = raw.get("height")
+    if not (_is_numeric(raw_w) and _is_numeric(raw_h)):
+        return None
+    width = int(round(raw_w))
+    height = int(round(raw_h))
+    if not (200 <= width <= 16384 and 200 <= height <= 16384):
+        return None
+
+    out: dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "maximized": bool(raw.get("maximized", False)),
+    }
+
+    raw_x = raw.get("x")
+    raw_y = raw.get("y")
+    if _is_numeric(raw_x) and _is_numeric(raw_y):
+        x = int(round(raw_x))
+        y = int(round(raw_y))
+        if -32768 <= x <= 32768 and -32768 <= y <= 32768:
+            out["x"] = x
+            out["y"] = y
+
+    raw_sw = raw.get("screen_width")
+    raw_sh = raw.get("screen_height")
+    if _is_numeric(raw_sw) and _is_numeric(raw_sh):
+        sw = int(round(raw_sw))
+        sh = int(round(raw_sh))
+        if 320 <= sw <= 16384 and 240 <= sh <= 16384:
+            out["screen_width"] = sw
+            out["screen_height"] = sh
+
+    raw_ratio = raw.get("paned_ratio")
+    if _is_numeric(raw_ratio):
+        ratio = float(raw_ratio)
+        if 0.0 < ratio < 1.0:
+            out["paned_ratio"] = round(max(0.15, min(0.85, ratio)), 4)
+
+    return out
+
+
 def load_settings() -> dict[str, Any]:
     """Load persisted settings, returning defaults if absent or unreadable."""
     settings = dict(_DEFAULT_SETTINGS)
@@ -93,6 +144,7 @@ def load_settings() -> dict[str, Any]:
                 "dark",
             ):
                 settings["theme"] = raw["theme"].strip().lower()
+            settings["window"] = _sanitize_window_settings(raw.get("window"))
     except (OSError, json.JSONDecodeError):
         pass
     return settings
@@ -108,6 +160,7 @@ def save_settings(settings: dict[str, Any]) -> Path:
         "update_source": str(settings.get("update_source", "")).strip(),
         "auto_check_updates": bool(settings.get("auto_check_updates", False)),
         "theme": theme,
+        "window": _sanitize_window_settings(settings.get("window")),
     }
     path.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path

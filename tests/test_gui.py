@@ -11,7 +11,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from human_mouse.gui import HumanMouseApp, run_self_test
+from human_mouse.gui import (
+    HumanMouseApp,
+    _compute_restored_window_geometry,
+    _parse_tk_geometry,
+    run_self_test,
+)
 from human_mouse.updater import get_patch_dir, load_settings
 from human_mouse.win11_theme import DARK_PALETTE, LIGHT_PALETTE
 
@@ -244,6 +249,108 @@ class TestHumanMouseGUI(unittest.TestCase):
                     root.destroy()
                     del app
                     del root
+                    gc.collect()
+
+    def test_geometry_helpers_parsing_scaling_and_clamping(self) -> None:
+        self.assertEqual(_parse_tk_geometry("1120x740+120+80"), (1120, 740, 120, 80))
+        self.assertEqual(_parse_tk_geometry("1120x740+-200+80"), (1120, 740, -200, 80))
+        self.assertIsNone(_parse_tk_geometry("invalid"))
+        self.assertIsNone(_parse_tk_geometry("100x100+0+0"))
+
+        # Default fallback when no saved state exists
+        w, h, x, y, max_flag, ratio = _compute_restored_window_geometry(None, 1920, 1080)
+        self.assertEqual((w, h, x, y, max_flag, ratio), (1240, 810, None, None, False, None))
+
+        # Exact restoration on same resolution
+        saved = {
+            "width": 1340,
+            "height": 860,
+            "x": 120,
+            "y": 90,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "maximized": False,
+            "paned_ratio": 0.45,
+        }
+        self.assertEqual(
+            _compute_restored_window_geometry(saved, 1920, 1080),
+            (1340, 860, 120, 90, False, 0.45),
+        )
+
+        # Proportional scaling when display resolution changes
+        w2, h2, x2, y2, max2, ratio2 = _compute_restored_window_geometry(saved, 2560, 1440)
+        self.assertEqual((w2, h2), (1787, 1147))
+        self.assertIsNone(x2)
+        self.assertIsNone(y2)
+        self.assertFalse(max2)
+        self.assertEqual(ratio2, 0.45)
+
+        # Clamping to min size and dropping off-screen position
+        off_screen = {
+            "width": 600,
+            "height": 400,
+            "x": 5000,
+            "y": 3000,
+            "screen_width": 1920,
+            "screen_height": 1080,
+            "maximized": True,
+            "paned_ratio": 0.95,
+        }
+        self.assertEqual(
+            _compute_restored_window_geometry(off_screen, 1920, 1080),
+            (900, 620, None, None, True, 0.85),
+        )
+
+    def test_gui_persists_and_restores_window_proportion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"HUMAN_MOUSE_APP_DIR": tmp}):
+                root1 = tk.Tk()
+                root1.withdraw()
+                app1 = HumanMouseApp(root1, dry_run_default=True, enable_live_cursor_poll=False)
+                try:
+                    app1._last_paned_ratio = 0.45
+                    with mock.patch.object(root1, "geometry", return_value="1340x860+120+90"):
+                        app1._on_close()
+                finally:
+                    if not app1._closed:
+                        app1.shutdown()
+                    try:
+                        root1.destroy()
+                    except tk.TclError:
+                        pass
+                    del app1
+                    del root1
+
+                saved = load_settings()["window"]
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved["width"], 1340)
+                self.assertEqual(saved["height"], 860)
+                self.assertEqual(saved["x"], 120)
+                self.assertEqual(saved["y"], 90)
+                self.assertEqual(saved["paned_ratio"], 0.45)
+
+                root2 = tk.Tk()
+                root2.withdraw()
+                app2 = HumanMouseApp(root2, dry_run_default=True, enable_live_cursor_poll=False)
+                try:
+                    root2.update_idletasks()
+                    self.assertEqual(root2.geometry(), "1340x860+120+90")
+                    self.assertEqual(app2._pending_paned_ratio, 0.45)
+
+                    # Theme persistence must keep saved window layout intact
+                    app2.apply_theme("dark", persist=True)
+                    self.assertEqual(load_settings()["window"], saved)
+
+                    with mock.patch.object(app2.main_paned, "sashpos") as mock_sashpos:
+                        applied = app2._apply_pending_paned_ratio(width_override=1200)
+                        self.assertTrue(applied)
+                        mock_sashpos.assert_called_once_with(0, 540)
+                finally:
+                    app2.shutdown()
+                    root2.destroy()
+                    del app2
+                    del root2
                     gc.collect()
 
 

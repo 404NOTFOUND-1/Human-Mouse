@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import queue
+import re
 import sys
 import threading
 import time
@@ -80,6 +81,94 @@ _COMMON_HOTKEYS = (
 )
 
 
+_MIN_WINDOW_WIDTH = 900
+_MIN_WINDOW_HEIGHT = 620
+_GEOMETRY_RE = re.compile(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$")
+
+
+def _parse_tk_geometry(geom: str) -> tuple[int, int, int, int] | None:
+    """Parse a Tk geometry string like '1120x740+-200+80' into `(w, h, x, y)`."""
+    if not isinstance(geom, str):
+        return None
+    match = _GEOMETRY_RE.match(geom.strip())
+    if not match:
+        return None
+    w, h, x, y = (int(part) for part in match.groups())
+    if w < 200 or h < 200:
+        return None
+    return (w, h, x, y)
+
+
+def _compute_restored_window_geometry(
+    saved: dict[str, Any] | None,
+    screen_w: int,
+    screen_h: int,
+    virtual_bounds: tuple[int, int, int, int] | None = None,
+    min_w: int = _MIN_WINDOW_WIDTH,
+    min_h: int = _MIN_WINDOW_HEIGHT,
+) -> tuple[int, int, int | None, int | None, bool, float | None]:
+    """Compute startup window size, position, maximized flag, and split ratio."""
+    if not isinstance(saved, dict) or "width" not in saved or "height" not in saved:
+        sw = max(1280, screen_w)
+        sh = max(800, screen_h)
+        width = min(1240, max(920, int(sw * 0.72)))
+        height = min(840, max(640, int(sh * 0.75)))
+        return (width, height, None, None, False, None)
+
+    raw_w = int(saved["width"])
+    raw_h = int(saved["height"])
+    saved_sw = saved.get("screen_width")
+    saved_sh = saved.get("screen_height")
+
+    if (
+        isinstance(saved_sw, int)
+        and isinstance(saved_sh, int)
+        and saved_sw > 0
+        and saved_sh > 0
+        and (saved_sw != screen_w or saved_sh != screen_h)
+    ):
+        target_w = int(round(raw_w * (screen_w / saved_sw)))
+        target_h = int(round(raw_h * (screen_h / saved_sh)))
+        x: int | None = None
+        y: int | None = None
+    else:
+        target_w = raw_w
+        target_h = raw_h
+        raw_x = saved.get("x")
+        raw_y = saved.get("y")
+        left, top, right, bottom = (
+            virtual_bounds
+            if virtual_bounds is not None
+            else (0, 0, max(1, screen_w) - 1, max(1, screen_h) - 1)
+        )
+        if (
+            isinstance(raw_x, int)
+            and isinstance(raw_y, int)
+            and not isinstance(raw_x, bool)
+            and not isinstance(raw_y, bool)
+            and (left - target_w + 120) <= raw_x <= (right - 120)
+            and top <= raw_y <= (bottom - 80)
+        ):
+            x = raw_x
+            y = raw_y
+        else:
+            x = None
+            y = None
+
+    width = max(min_w, min(max(min_w, screen_w), target_w))
+    height = max(min_h, min(max(min_h, screen_h), target_h))
+    maximized = bool(saved.get("maximized", False))
+
+    raw_ratio = saved.get("paned_ratio")
+    paned_ratio: float | None = None
+    if not isinstance(raw_ratio, bool) and isinstance(raw_ratio, (int, float)):
+        ratio_val = float(raw_ratio)
+        if 0.0 < ratio_val < 1.0:
+            paned_ratio = max(0.15, min(0.85, ratio_val))
+
+    return (width, height, x, y, maximized, paned_ratio)
+
+
 def _safe_int_str(raw: str, field_label: str) -> int:
     s = raw.strip()
     if not s:
@@ -121,6 +210,7 @@ class HumanMouseApp:
         self._pick_after_id: str | None = None
         self._queue_after_id: str | None = None
         self._auto_update_after_id: str | None = None
+        self._restore_after_id: str | None = None
         self._ui_queue: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
         self._minimized_for_run = False
         self._cursor_backend: Win32MouseBackend | None = None
@@ -133,6 +223,12 @@ class HumanMouseApp:
         self._pending_update: UpdateInfo | None = None
         self._checking_update = False
         self._updating = False
+        self._last_normal_geometry: tuple[int, int, int, int] | None = None
+        self._last_normal_size: tuple[int, int] = (_MIN_WINDOW_WIDTH, _MIN_WINDOW_HEIGHT)
+        self._was_maximized: bool = False
+        self._last_paned_ratio: float | None = None
+        self._pending_paned_ratio: float | None = None
+        self._restore_maximized: bool = False
 
         self._configure_window()
         self._init_vars(dry_run_default)
@@ -146,13 +242,12 @@ class HumanMouseApp:
             self.append_log("就绪：可在左侧定制坐标/文本步骤，或从右上角载入预设模板。")
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.main_paned.bind("<Configure>", self._on_paned_configure, add="+")
+        self.main_paned.bind("<ButtonRelease-1>", self._on_paned_release, add="+")
         self._schedule_ui_pump()
-        # Re-apply DWM frame attributes once the top-level window is mapped so the title bar
-        # picks up the active Light/Dark caption color immediately on startup as well.
-        self.root.after(
-            0,
-            lambda: None if self._closed else apply_dwm_window_style(self.root, self._palette),
-        )
+        # Re-apply DWM frame attributes and deferred layout restoration once mapped.
+        self._restore_after_id = self.root.after(0, self._on_startup_mapped)
         if self.enable_live_cursor_poll:
             self._schedule_cursor_poll()
             if self._settings.get("auto_check_updates") and self._settings.get("update_source"):
@@ -166,12 +261,28 @@ class HumanMouseApp:
     def _configure_window(self) -> None:
         patch_badge = " [热更新]" if is_running_patched() else ""
         self.root.title(f"HumanMouse Studio v{__version__}{patch_badge} — 拟人化键鼠定制工具")
-        sw = max(1280, self.root.winfo_screenwidth())
-        sh = max(800, self.root.winfo_screenheight())
-        width = min(1240, max(920, int(sw * 0.72)))
-        height = min(840, max(640, int(sh * 0.75)))
-        self.root.geometry(f"{width}x{height}")
-        self.root.minsize(900, 620)
+        screen_w = max(1, self.root.winfo_screenwidth())
+        screen_h = max(1, self.root.winfo_screenheight())
+        backend = self._get_cursor_backend()
+        virtual_bounds = backend.get_virtual_bounds().as_tuple() if backend is not None else None
+        width, height, x, y, maximized, paned_ratio = _compute_restored_window_geometry(
+            self._settings.get("window"),
+            screen_w,
+            screen_h,
+            virtual_bounds=virtual_bounds,
+        )
+        self.root.minsize(_MIN_WINDOW_WIDTH, _MIN_WINDOW_HEIGHT)
+        if x is not None and y is not None:
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+            self._last_normal_geometry = (width, height, x, y)
+        else:
+            self.root.geometry(f"{width}x{height}")
+            self._last_normal_geometry = None
+        self._last_normal_size = (width, height)
+        self._was_maximized = maximized
+        self._restore_maximized = maximized
+        self._last_paned_ratio = paned_ratio
+        self._pending_paned_ratio = paned_ratio
 
     def _init_vars(self, dry_run_default: bool) -> None:
         # Global settings
@@ -403,17 +514,17 @@ class HumanMouseApp:
         ).pack(side=tk.LEFT, padx=(8, 0))
 
         # 3. Main split pane: left editor card, right step list card
-        paned = ttk.Panedwindow(outer, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        self.main_paned = ttk.Panedwindow(outer, orient=tk.HORIZONTAL)
+        self.main_paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
 
         left_border, left_pane = self._create_card(
-            paned, title="步骤编辑器 · 定制点击坐标与输入内容", padding=(14, 10)
+            self.main_paned, title="步骤编辑器 · 定制点击坐标与输入内容", padding=(14, 10)
         )
         right_border, right_pane = self._create_card(
-            paned, title="任务步骤列表", padding=(14, 10)
+            self.main_paned, title="任务步骤列表", padding=(14, 10)
         )
-        paned.add(left_border, weight=2)
-        paned.add(right_border, weight=3)
+        self.main_paned.add(left_border, weight=2)
+        self.main_paned.add(right_border, weight=3)
 
         self._build_editor_pane(left_pane)
         self._build_list_pane(right_pane)
@@ -1846,6 +1957,140 @@ class HumanMouseApp:
         ttk.Button(btn_row, text="关闭", command=dlg.destroy).pack(side=tk.RIGHT)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
 
+    def _on_startup_mapped(self) -> None:
+        self._restore_after_id = None
+        if self._closed:
+            return
+        apply_dwm_window_style(self.root, self._palette)
+        if self._restore_maximized:
+            try:
+                if self.root.state() != "withdrawn":
+                    self.root.state("zoomed")
+            except tk.TclError:
+                pass
+        self._apply_pending_paned_ratio()
+
+    def _on_root_configure(self, event: Any) -> None:
+        if self._closed or getattr(event, "widget", None) is not self.root:
+            return
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state == "zoomed":
+            self._was_maximized = True
+        elif state == "normal":
+            self._was_maximized = False
+            parsed = _parse_tk_geometry(self.root.geometry())
+            if parsed is not None:
+                w, h, _x, _y = parsed
+                if w >= _MIN_WINDOW_WIDTH and h >= _MIN_WINDOW_HEIGHT:
+                    self._last_normal_geometry = parsed
+                    self._last_normal_size = (w, h)
+
+    def _apply_pending_paned_ratio(self, width_override: int | None = None) -> bool:
+        if self._closed or self._pending_paned_ratio is None:
+            return False
+        try:
+            total_w = (
+                int(width_override)
+                if width_override is not None
+                else int(self.main_paned.winfo_width())
+            )
+        except tk.TclError:
+            return False
+        if total_w < 300:
+            return False
+        target = max(180, min(total_w - 180, int(round(total_w * self._pending_paned_ratio))))
+        try:
+            self.main_paned.sashpos(0, target)
+            state = self.root.state()
+        except tk.TclError:
+            return False
+        if (not self._restore_maximized) or state == "zoomed":
+            self._pending_paned_ratio = None
+            self._restore_maximized = False
+        return True
+
+    def _on_paned_configure(self, event: Any) -> None:
+        if self._pending_paned_ratio is not None:
+            self._apply_pending_paned_ratio(getattr(event, "width", None))
+
+    def _on_paned_release(self, _event: Any) -> None:
+        if self._closed or self._pending_paned_ratio is not None:
+            return
+        try:
+            total_w = int(self.main_paned.winfo_width())
+            pos = int(self.main_paned.sashpos(0))
+        except tk.TclError:
+            return
+        if total_w >= 200 and 0 < pos < total_w:
+            self._last_paned_ratio = round(max(0.15, min(0.85, pos / total_w)), 4)
+
+    def save_window_state(self) -> dict[str, Any] | None:
+        """Persist current window dimensions, position, maximized state, and split ratio."""
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            state = "normal"
+
+        if state == "zoomed":
+            maximized = True
+        elif state == "normal":
+            maximized = False
+        else:
+            maximized = self._was_maximized
+
+        geom: tuple[int, int, int, int] | None = None
+        if state in ("normal", "withdrawn"):
+            try:
+                geom = _parse_tk_geometry(self.root.geometry())
+            except tk.TclError:
+                geom = None
+        if geom is None:
+            geom = self._last_normal_geometry
+
+        if geom is not None:
+            w, h, x, y = geom
+        else:
+            w, h = self._last_normal_size
+            x, y = None, None
+
+        if state in ("normal", "zoomed"):
+            try:
+                total_w = int(self.main_paned.winfo_width())
+                pos = int(self.main_paned.sashpos(0))
+                if total_w >= 200 and 0 < pos < total_w:
+                    self._last_paned_ratio = round(max(0.15, min(0.85, pos / total_w)), 4)
+            except tk.TclError:
+                pass
+
+        try:
+            screen_w = max(1, int(self.root.winfo_screenwidth()))
+            screen_h = max(1, int(self.root.winfo_screenheight()))
+        except tk.TclError:
+            screen_w, screen_h = 1920, 1080
+
+        window_cfg: dict[str, Any] = {
+            "width": w,
+            "height": h,
+            "screen_width": screen_w,
+            "screen_height": screen_h,
+            "maximized": maximized,
+        }
+        if x is not None and y is not None:
+            window_cfg["x"] = x
+            window_cfg["y"] = y
+        if self._last_paned_ratio is not None:
+            window_cfg["paned_ratio"] = self._last_paned_ratio
+
+        self._settings["window"] = window_cfg
+        try:
+            save_settings(self._settings)
+        except OSError:
+            pass
+        return window_cfg
+
     def shutdown(self) -> None:
         self._closed = True
         self._stop_event.set()
@@ -1854,6 +2099,7 @@ class HumanMouseApp:
             self._pick_after_id,
             self._queue_after_id,
             self._auto_update_after_id,
+            self._restore_after_id,
         ):
             if after_id is not None:
                 try:
@@ -1864,6 +2110,7 @@ class HumanMouseApp:
         self._pick_after_id = None
         self._queue_after_id = None
         self._auto_update_after_id = None
+        self._restore_after_id = None
         if (
             self._worker_thread is not None
             and self._worker_thread.is_alive()
@@ -1872,6 +2119,8 @@ class HumanMouseApp:
             self._worker_thread.join(timeout=1.0)
 
     def _on_close(self) -> None:
+        if not self._closed:
+            self.save_window_state()
         self.shutdown()
         self.root.destroy()
 

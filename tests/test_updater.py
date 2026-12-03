@@ -62,11 +62,35 @@ class TestUpdater(unittest.TestCase):
                 defaults = load_settings()
                 self.assertEqual(defaults["update_source"], "")
                 self.assertFalse(defaults["auto_check_updates"])
+                self.assertIsNone(defaults["window"])
 
-                save_settings({"update_source": "https://example.com/version.json", "auto_check_updates": True})
+                win_cfg = {
+                    "width": 1280,
+                    "height": 820,
+                    "x": -120,
+                    "y": 60,
+                    "screen_width": 1920,
+                    "screen_height": 1080,
+                    "maximized": True,
+                    "paned_ratio": 0.425,
+                }
+                save_settings(
+                    {
+                        "update_source": "https://example.com/version.json",
+                        "auto_check_updates": True,
+                        "window": win_cfg,
+                    }
+                )
                 loaded = load_settings()
                 self.assertEqual(loaded["update_source"], "https://example.com/version.json")
                 self.assertTrue(loaded["auto_check_updates"])
+                self.assertEqual(loaded["window"], win_cfg)
+
+                # Invalid window payloads are sanitized to None
+                save_settings({"window": {"width": "bad", "height": 500}})
+                self.assertIsNone(load_settings()["window"])
+                save_settings({"window": {"width": 50, "height": 50}})
+                self.assertIsNone(load_settings()["window"])
 
     def test_make_release_local_and_http_patch_apply_and_clear(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
