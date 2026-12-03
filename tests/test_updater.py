@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import functools
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import socketserver
@@ -429,6 +431,33 @@ class TestUpdater(unittest.TestCase):
             self.assertEqual(spawn_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
             self.assertNotIn("_PYI_APPLICATION_HOME_DIR", spawn_env)
             self.assertNotIn("TCL_LIBRARY", spawn_env)
+
+    def test_launcher_supersedes_stale_patch_versions(self) -> None:
+        launcher_path = ROOT / "launch_app.pyw"
+        loader = importlib.machinery.SourceFileLoader("launch_app_mod", str(launcher_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        launcher = importlib.util.module_from_spec(spec)
+        loader.exec_module(launcher)
+
+        self.assertFalse(launcher._is_newer_version("0.3.2", "0.3.2"))
+        self.assertFalse(launcher._is_newer_version("0.3.1", "0.3.2"))
+        self.assertTrue(launcher._is_newer_version("0.3.3", "0.3.2"))
+        self.assertFalse(launcher._is_newer_version(None, "0.3.2"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            patch_dir = Path(tmp) / "patch"
+            pkg_dir = patch_dir / "human_mouse"
+            pkg_dir.mkdir(parents=True)
+            (pkg_dir / "version.py").write_text('__version__ = "0.3.3"\n', encoding="utf-8")
+            self.assertEqual(launcher._read_patch_version(patch_dir), "0.3.3")
+
+            # Fallback to patch_meta.json when version.py is absent
+            (pkg_dir / "version.py").unlink()
+            (patch_dir / "patch_meta.json").write_text(
+                json.dumps({"version": "0.3.2"}), encoding="utf-8"
+            )
+            self.assertEqual(launcher._read_patch_version(patch_dir), "0.3.2")
 
 
 if __name__ == "__main__":
