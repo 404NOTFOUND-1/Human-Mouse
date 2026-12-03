@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import posixpath
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -191,15 +193,72 @@ def _is_http_url(text: str) -> bool:
     return low.startswith("http://") or low.startswith("https://")
 
 
+_GITHUB_TAG_RE = re.compile(r"/releases/tag/([^/?#]+)")
+_GITHUB_ASSET_HREF_RE = re.compile(r'href="(/[^"\s<>]+/releases/download/[^"\s<>]+)"')
+
+
+def _extract_github_repo(source: str) -> str | None:
+    """Extract 'owner/repo' if `source` targets a GitHub repo or latest-release endpoint."""
+    cleaned = source.strip()
+    if not cleaned:
+        return None
+
+    if cleaned.lower().startswith("github:"):
+        repo = cleaned[7:].strip().strip("/")
+        if repo.lower().endswith(".git"):
+            repo = repo[:-4]
+        parts = [p for p in repo.split("/") if p]
+        if len(parts) == 2:
+            return f"{parts[0]}/{parts[1]}"
+        return None
+
+    if not _is_http_url(cleaned):
+        return None
+
+    parsed = urllib.parse.urlparse(cleaned)
+    host = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    if path.lower().endswith(".json"):
+        return None
+
+    parts = [p for p in path.split("/") if p]
+    if host == "api.github.com":
+        if len(parts) == 5 and parts[0] == "repos" and parts[3] == "releases" and parts[4] == "latest":
+            return f"{parts[1]}/{parts[2]}"
+        return None
+
+    if host in ("github.com", "www.github.com"):
+        if len(parts) == 2:
+            repo_name = parts[1][:-4] if parts[1].lower().endswith(".git") else parts[1]
+            return f"{parts[0]}/{repo_name}" if repo_name else None
+        if len(parts) == 3 and parts[2] == "releases":
+            return f"{parts[0]}/{parts[1]}"
+        if len(parts) == 4 and parts[2] == "releases" and parts[3] == "latest":
+            return f"{parts[0]}/{parts[1]}"
+    return None
+
+
 def normalize_update_source(source: str) -> str:
     """Normalize shorthand update sources such as 'github:owner/repo'."""
     cleaned = source.strip()
     if cleaned.lower().startswith("github:"):
-        repo = cleaned[7:].strip().strip("/")
-        if "/" not in repo:
+        repo = _extract_github_repo(cleaned)
+        if repo is None:
             raise ValueError("GitHub 简写格式应为 github:用户名/仓库名")
         return f"https://api.github.com/repos/{repo}/releases/latest"
     return cleaned
+
+
+def _github_headers(current_version: str, is_api: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "User-Agent": f"HumanMouseStudio/{current_version}",
+        "Accept": "application/vnd.github+json" if is_api else "application/json",
+    }
+    if is_api:
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def _fetch_manifest_json(norm_source: str, current_version: str, timeout: float) -> tuple[dict[str, Any], str | Path]:
@@ -209,12 +268,10 @@ def _fetch_manifest_json(norm_source: str, current_version: str, timeout: float)
             if norm_source.endswith("/")
             else norm_source
         )
+        host = urllib.parse.urlparse(target_url).netloc.lower()
         req = urllib.request.Request(
             target_url,
-            headers={
-                "User-Agent": f"HumanMouseStudio/{current_version}",
-                "Accept": "application/json",
-            },
+            headers=_github_headers(current_version, is_api=(host == "api.github.com")),
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw_bytes = resp.read()
@@ -299,19 +356,14 @@ def _parse_github_release(
     )
 
 
-def check_for_updates(
+def _parse_manifest_data(
+    data: dict[str, Any],
+    manifest_loc: str | Path,
+    current_version: str,
     source: str,
-    current_version: str = __version__,
-    timeout: float = 10.0,
 ) -> UpdateInfo:
-    """Check an HTTP/HTTPS URL, GitHub repo, or local/LAN folder for updates."""
-    if not isinstance(source, str) or not source.strip():
-        raise ValueError("请先在「⚙ 设置」中填写更新源地址")
-    norm = normalize_update_source(source)
-    data, manifest_loc = _fetch_manifest_json(norm, current_version=current_version, timeout=timeout)
-
     if "tag_name" in data and "assets" in data:
-        return _parse_github_release(data, current_version=current_version, source=source.strip())
+        return _parse_github_release(data, current_version=current_version, source=source)
 
     latest_version = str(data.get("version") or "").strip()
     if not latest_version:
@@ -352,7 +404,118 @@ def check_for_updates(
         download_url=download_url,
         sha256=sha256,
         notes=notes,
-        source=source.strip(),
+        source=source,
+    )
+
+
+def _check_github_release_web(
+    repo: str,
+    current_version: str,
+    source: str,
+    timeout: float,
+) -> UpdateInfo:
+    """Resolve the latest GitHub Release via web endpoints (avoids api.github.com rate limits)."""
+    manifest_url = f"https://github.com/{repo}/releases/latest/download/version.json"
+    try:
+        data, manifest_loc = _fetch_manifest_json(
+            manifest_url, current_version=current_version, timeout=timeout
+        )
+        return _parse_manifest_data(
+            data, manifest_loc=manifest_loc, current_version=current_version, source=source
+        )
+    except (urllib.error.URLError, json.JSONDecodeError, ValueError):
+        pass
+
+    latest_url = f"https://github.com/{repo}/releases/latest"
+    req = urllib.request.Request(
+        latest_url,
+        headers={"User-Agent": f"HumanMouseStudio/{current_version}", "Accept": "text/html"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+
+    tag_match = _GITHUB_TAG_RE.search(urllib.parse.urlparse(final_url).path)
+    if not tag_match:
+        raise ValueError(f"GitHub 仓库 {repo} 尚未发布任何 Release。")
+    tag_name = urllib.parse.unquote(tag_match.group(1))
+
+    assets_url = (
+        f"https://github.com/{repo}/releases/expanded_assets/"
+        f"{urllib.parse.quote(tag_name, safe='')}"
+    )
+    assets_req = urllib.request.Request(
+        assets_url,
+        headers={"User-Agent": f"HumanMouseStudio/{current_version}", "Accept": "text/html"},
+    )
+    with urllib.request.urlopen(assets_req, timeout=timeout) as resp:
+        page_html = resp.read().decode("utf-8", errors="replace")
+
+    prefix = f"/{repo}/releases/download/".lower()
+    seen: set[str] = set()
+    assets: list[dict[str, str]] = []
+    for raw_href in _GITHUB_ASSET_HREF_RE.findall(page_html):
+        href = html.unescape(raw_href)
+        if not href.lower().startswith(prefix) or href in seen:
+            continue
+        seen.add(href)
+        asset_path = urllib.parse.urlparse(href).path
+        asset_name = urllib.parse.unquote(posixpath.basename(asset_path))
+        assets.append(
+            {
+                "name": asset_name,
+                "browser_download_url": f"https://github.com{href}",
+            }
+        )
+
+    return _parse_github_release(
+        {"tag_name": tag_name, "body": "", "assets": assets},
+        current_version=current_version,
+        source=source,
+    )
+
+
+def check_for_updates(
+    source: str,
+    current_version: str = __version__,
+    timeout: float = 10.0,
+) -> UpdateInfo:
+    """Check an HTTP/HTTPS URL, GitHub repo, or local/LAN folder for updates."""
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("请先在「⚙ 设置」中填写更新源地址")
+    cleaned_source = source.strip()
+    gh_repo = _extract_github_repo(cleaned_source)
+    norm = (
+        f"https://api.github.com/repos/{gh_repo}/releases/latest"
+        if gh_repo is not None
+        else normalize_update_source(cleaned_source)
+    )
+
+    try:
+        data, manifest_loc = _fetch_manifest_json(
+            norm, current_version=current_version, timeout=timeout
+        )
+    except urllib.error.HTTPError as exc:
+        if gh_repo is not None and exc.code in (403, 429):
+            try:
+                return _check_github_release_web(
+                    gh_repo,
+                    current_version=current_version,
+                    source=cleaned_source,
+                    timeout=timeout,
+                )
+            except (urllib.error.URLError, OSError) as fallback_exc:
+                raise RuntimeError(
+                    "GitHub API 请求被限流 (HTTP 403/429)，且自动切换网页解析也失败："
+                    f"{fallback_exc}。请稍后重试、设置环境变量 GITHUB_TOKEN，或改用 version.json / 本地目录更新源。"
+                ) from fallback_exc
+        if gh_repo is not None and exc.code == 404:
+            raise ValueError(
+                f"未找到 GitHub 仓库 {gh_repo} 或其尚未发布任何 Release (HTTP 404)。"
+            ) from exc
+        raise
+
+    return _parse_manifest_data(
+        data, manifest_loc=manifest_loc, current_version=current_version, source=cleaned_source
     )
 
 

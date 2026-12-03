@@ -11,12 +11,14 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
 
 from human_mouse.updater import (
     UpdateInfo,
+    _extract_github_repo,
     apply_patch_update,
     check_for_updates,
     clear_patch,
@@ -241,6 +243,128 @@ class TestUpdater(unittest.TestCase):
                 self.assertIn("99999", content)
             finally:
                 bat.unlink(missing_ok=True)
+
+    def test_extract_github_repo_variants(self) -> None:
+        self.assertEqual(_extract_github_repo("github:owner/repo"), "owner/repo")
+        self.assertEqual(_extract_github_repo("github:owner/repo.git/"), "owner/repo")
+        self.assertEqual(_extract_github_repo("https://github.com/owner/repo"), "owner/repo")
+        self.assertEqual(_extract_github_repo("https://github.com/owner/repo/releases"), "owner/repo")
+        self.assertEqual(
+            _extract_github_repo("https://github.com/owner/repo/releases/latest"),
+            "owner/repo",
+        )
+        self.assertEqual(
+            _extract_github_repo("https://api.github.com/repos/owner/repo/releases/latest"),
+            "owner/repo",
+        )
+        self.assertIsNone(
+            _extract_github_repo("https://github.com/owner/repo/releases/latest/download/version.json")
+        )
+        self.assertIsNone(_extract_github_repo("https://example.com/updates/version.json"))
+
+    def test_github_403_rate_limit_fallback_and_token_header(self) -> None:
+        class _FakeResp:
+            def __init__(self, data: bytes, final_url: str = "") -> None:
+                self._data = data
+                self._final_url = final_url
+
+            def read(self) -> bytes:
+                return self._data
+
+            def geturl(self) -> str:
+                return self._final_url
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        # Case A: API returns 403 rate limit exceeded -> fallback to version.json asset
+        manifest_bytes = json.dumps(
+            {
+                "version": "1.2.5",
+                "package_type": "patch",
+                "download_url": "human_mouse_patch_1.2.5.zip",
+                "sha256": "b" * 64,
+                "notes": "Fallback manifest",
+            }
+        ).encode("utf-8")
+
+        def _urlopen_case_a(req: object, timeout: float = 10.0) -> _FakeResp:
+            url = req.full_url  # type: ignore[attr-defined]
+            if "api.github.com" in url:
+                raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
+            if url == "https://github.com/owner/repo/releases/latest/download/version.json":
+                return _FakeResp(manifest_bytes, final_url=url)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=_urlopen_case_a):
+            info_a = check_for_updates("github:owner/repo", current_version="0.3.1")
+        self.assertTrue(info_a.has_update)
+        self.assertEqual(info_a.latest_version, "1.2.5")
+        self.assertEqual(info_a.package_type, "patch")
+        self.assertEqual(info_a.sha256, "b" * 64)
+        self.assertEqual(info_a.notes, "Fallback manifest")
+        self.assertEqual(
+            info_a.download_url,
+            "https://github.com/owner/repo/releases/latest/download/human_mouse_patch_1.2.5.zip",
+        )
+
+        # Case B: API returns 403 and version.json is 404 -> fallback to web redirect + expanded_assets
+        expanded_html = (
+            '<div>'
+            '<a href="/Owner/Repo/releases/download/v1.3.0/HumanMouseStudio_1.3.0.exe">exe</a>'
+            '<a href="/Owner/Repo/releases/download/v1.3.0/human_mouse_patch_1.3.0.zip">zip</a>'
+            "</div>"
+        ).encode("utf-8")
+
+        def _urlopen_case_b(req: object, timeout: float = 10.0) -> _FakeResp:
+            url = req.full_url  # type: ignore[attr-defined]
+            if "api.github.com" in url:
+                raise urllib.error.HTTPError(url, 403, "rate limit exceeded", {}, None)
+            if url.endswith("/download/version.json"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+            if url == "https://github.com/owner/repo/releases/latest":
+                return _FakeResp(b"", final_url="https://github.com/owner/repo/releases/tag/v1.3.0")
+            if url == "https://github.com/owner/repo/releases/expanded_assets/v1.3.0":
+                return _FakeResp(expanded_html, final_url=url)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=_urlopen_case_b):
+            info_b = check_for_updates("https://github.com/owner/repo", current_version="0.3.1")
+        self.assertTrue(info_b.has_update)
+        self.assertEqual(info_b.latest_version, "v1.3.0")
+        self.assertEqual(info_b.package_type, "patch")
+        self.assertEqual(
+            info_b.download_url,
+            "https://github.com/Owner/Repo/releases/download/v1.3.0/human_mouse_patch_1.3.0.zip",
+        )
+
+        # Case C: GITHUB_TOKEN is forwarded as Bearer Authorization header on API requests
+        seen_headers: dict[str, str] = {}
+        gh_ok = json.dumps(
+            {
+                "tag_name": "v1.4.0",
+                "body": "ok",
+                "assets": [
+                    {
+                        "name": "human_mouse_patch_1.4.0.zip",
+                        "browser_download_url": "https://example.com/patch.zip",
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        def _urlopen_case_c(req: object, timeout: float = 10.0) -> _FakeResp:
+            seen_headers.update(dict(req.header_items()))  # type: ignore[attr-defined]
+            return _FakeResp(gh_ok)
+
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_testtoken123"}):
+            with mock.patch("urllib.request.urlopen", side_effect=_urlopen_case_c):
+                info_c = check_for_updates("github:owner/repo", current_version="0.3.1")
+        self.assertEqual(info_c.latest_version, "v1.4.0")
+        self.assertEqual(seen_headers.get("Authorization"), "Bearer ghp_testtoken123")
 
 
 if __name__ == "__main__":
